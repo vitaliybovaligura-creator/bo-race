@@ -1299,7 +1299,7 @@ const clampN=(v,a,b)=>Math.max(a,Math.min(b,v)), sleep=ms=>new Promise(r=>setTim
 const parse=(v,f=null)=>{try{return JSON.parse(v)||f}catch{return f}};
 const dbkey=id=>'race3-room-'+id, photokey=(id,p)=>'race3-photo-'+id+'-'+p;
 let hostCache=null, relay=null, relayRoom=null, bridge=null, online=false, connecting=false, latest=null, lastSnapshot=0, sendQueue=false, flushPending=false, guestCID=null;
-const pending=new Map();let counter=0;
+const pending=new Map();let counter=0;const voiceSession=U();let voiceOKAt=0,voiceReject='',lastVoiceAckSeq=0,voiceProbeAt=0;
 const engineId=U(), engineKey=id=>'race3-engine-'+id;
 let engineOwned=false, engineChannel=null, engineLast=0, lastEngineBeat=0, lastAnnounce=0, localPending=new Map(), guestLastReconnect=0;
 const controlView=()=>view==='host'||view==='screen';
@@ -1345,7 +1345,7 @@ function advanceVoice(r,now=Date.now()){
   p.motionAt=Math.max(from,until);
  }
 }
-function snapshot(r,guest=false,me=null){const now=Date.now();if(!controlView()||engineOwned||!engineChannel)advanceVoice(r,now);tickBots(r,now);const ps=r.players.slice().sort((a,b)=>b.score-a.score||a.id.localeCompare(b.id));const p=ps.find(p=>p.id===me?.id);let v={room:r.room,phase:phaseOf(r,now),starts:r.starts,duration:r.duration,round:r.round,mode:'all',now,capacity:CAP,total:ps.length,readyCount:ps.filter(p=>p.ready).length,online:!!r.online};
+function snapshot(r,guest=false,me=null){const now=Date.now();if(!controlView()||engineOwned||!engineChannel)advanceVoice(r,now);tickBots(r,now);const ps=r.players.slice().sort((a,b)=>b.score-a.score||a.id.localeCompare(b.id));const p=ps.find(p=>p.id===me?.id);let v={room:r.room,phase:phaseOf(r,now),starts:r.starts,duration:r.duration,round:r.round,mode:'all',now,version:VERSION,capacity:CAP,total:ps.length,readyCount:ps.filter(p=>p.ready).length,online:!!r.online};
  if(guest)return {...v,players:p?[p]:[],rank:p?ps.indexOf(p)+1:null};
  return {...v,players:ps.map(({token,joinId,last,...p})=>({...p,speed:phaseOf(r,now)==='race'?currentSpeed(p,now):0}))}
 }
@@ -1359,16 +1359,22 @@ function hostAction(path,b,r){let now=Date.now(),phase=phaseOf(r,now),p=r.player
   const q={id:U(),token:U(),joinId:b.joinId,name,gender:b.gender,score:0,ready:0,demo:0,has_photo:true,table_no:'',last:0};localStorage.setItem(photokey(r.room,q.id),photo);r.players.push(q);writeRoom(r);return {id:q.id,token:q.token};
  }
  if(path==='ready'){if(!p)throw Error('Участник не найден');p.ready=1;return save()}
- if(path==='push'){
-  if(!p||p.demo||b.round!==r.round)return {ok:false};
-  const seq=Number(b.seq)||0;if(seq&&seq<=(p.voiceSeq||0))return {ok:false};
+ if(path==='probe'){
+  if(!p)throw Error('Регистрация не подтверждена. Открой новый QR-код.');
+  p.ready=1;if(phase!=='race'){p.signalAt=now;p.signalLevel=0;p.velocity=0}save();return {ok:true,round:r.round,serverAt:now,version:VERSION}
+ }
+ if(path==='push'||path==='voice'){
+  if(!p||p.demo)throw Error('Участник не найден. Зарегистрируйся заново.');
+  if(Number(b.round)!==Number(r.round))throw Error('Номер забега изменился. Повторяем подключение.');
+  const seq=Number(b.seq)||0;
+  if(b.session&&p.voiceSession!==b.session){p.voiceSession=b.session;p.voiceSeq=0}
+  if(seq&&seq<=(p.voiceSeq||0))return {ok:true,duplicate:true,round:r.round,seq:p.voiceSeq,serverAt:now};
   if(seq)p.voiceSeq=seq;
   const v=clampN(Number(b.level)||0,0,1);
-  // Integrate previous speed up to this exact receipt, then change speed immediately.
   if(phase==='race')advanceVoice(r,now);
   p.ready=1;p.signalAt=now;p.signalLevel=v;p.velocity=phase==='race'?v:0;
   if(phase==='race')p.motionAt=now;
-  return save()
+  save();return {ok:true,round:r.round,seq,level:v,serverAt:now,score:p.score,version:VERSION}
  }
  if(b?.secret!==r.secret)throw Error('Только ведущий');
  if(path==='start'){if(!r.players.length)throw Error('Сначала добавьте участников');if(['countdown','race'].includes(phase))throw Error('Забег уже начался');r.players.forEach(p=>{p.score=0;p.last=0;p.voiceEnergy=0;p.voiceSeq=0;p.signalAt=0;p.signalLevel=0;p.velocity=0;p.motionAt=0});r.phase='race';r.starts=now+3000;r.duration=DURATION;r.round++;return save()}
@@ -1387,7 +1393,7 @@ const u16=n=>Uint8Array.of(n>>8,n&255);
 function field(s){const a=enc.encode(s);return bytes(u16(a.length),a)}
 function packet(h,v){let n=v.length,a=[];do{let b=n%128;n=Math.floor(n/128);a.push(b+(n?128:0))}while(n);return bytes(Uint8Array.of(h,...a),v)}
 class TinyMQ{
- constructor(url,id,onMessage,onStatus){this.url=url;this.id=id;this.msg=onMessage;this.status=onStatus;this.buf=new Uint8Array();this.seq=1;this.ok=false;this.lastRx=Date.now();this.subs=new Map();}
+ constructor(url,id,onMessage,onStatus){this.url=url;this.id=id;this.msg=onMessage;this.status=onStatus;this.buf=new Uint8Array();this.seq=1;this.ok=false;this.lastRx=Date.now();this.subs=new Map();this.outgoing=new Map();}
  async open(topics){return new Promise((resolve,reject)=>{
   let settled=false;const fail=e=>{if(settled)return;settled=true;clearTimeout(timer);this.close();reject(e instanceof Error?e:Error('Нет связи с сервером'))};const timer=setTimeout(()=>fail(Error('Нет связи с сервером')),6500);
   try{this.ws=new WebSocket(this.url,'mqtt');this.ws.binaryType='arraybuffer';}catch(e){fail(e);return}
@@ -1395,33 +1401,54 @@ class TinyMQ{
   this.ws.onerror=()=>fail(Error('Нет связи с сервером'));
   this.ws.onclose=()=>{this.ok=false;clearInterval(this.ping);this.status?.(false);fail(Error('Связь прервана'))};
   this.ws.onmessage=e=>{this.lastRx=Date.now();if(!(e.data instanceof ArrayBuffer))return;this.buf=bytes(this.buf,new Uint8Array(e.data));try{while(this.buf.length>=2){let v=0,m=1,j=1,k;do{if(j>=this.buf.length)return;k=this.buf[j++];v+=(k&127)*m;m*=128;if(m>268435456)throw Error('MQTT packet invalid')}while(k&128);if(this.buf.length<j+v)return;let h=this.buf[0],p=this.buf.slice(j,j+v);this.buf=this.buf.slice(j+v);let t=h>>4;
-   if(t===2){if(p[1]!==0)throw Error('Соединение отклонено');let id=this.seq++;this.send(packet(0x82,bytes(u16(id),...topics.map(t=>bytes(field(t),Uint8Array.of(0))))));}
+   if(t===2){if(p[1]!==0)throw Error('Соединение отклонено');let id=this.seq++;this.send(packet(0x82,bytes(u16(id),...topics.map(t=>bytes(field(t),Uint8Array.of(1))))));}
    else if(t===9){if(p.slice(2).some(x=>x===128))throw Error('Подписка отклонена');if(!settled){settled=true;clearTimeout(timer);this.ok=true;this.ping=setInterval(()=>{if(Date.now()-this.lastRx>26000){this.ok=false;this.status?.(false);this.close()}else this.send(Uint8Array.of(0xc0,0))},10000);this.status?.(true);resolve(this)}}
-   else if(t===3){let q=(p[0]<<8)|p[1],topic=dec.decode(p.slice(2,2+q)),i=2+q;if((h>>1)&3)i+=2;this.msg(topic,p.slice(i));}
+   else if(t===3){let q=(p[0]<<8)|p[1],topic=dec.decode(p.slice(2,2+q)),i=2+q;const qos=(h>>1)&3;if(qos){const pid=p.slice(i,i+2);i+=2;if(qos===1)this.send(packet(0x40,pid))}this.msg(topic,p.slice(i));}
+   else if(t===4){const pid=(p[0]<<8)|p[1];const cb=this.outgoing.get(pid);if(cb){this.outgoing.delete(pid);cb(true)}}
   }}catch(err){fail(err)}};
  })}
  send(v){if(this.ws?.readyState===1)this.ws.send(v)}
- publish(topic,v){if(!this.ok)throw Error('Нет связи с сервером');this.send(packet(0x30,bytes(field(topic),v)))}
- close(){clearInterval(this.ping);if(this.ws){this.ws.onclose=null;this.ws.close()}this.ok=false}
+ publish(topic,v,reliable=false){if(!this.ok||this.ws?.readyState!==1)throw Error('Нет связи с сервером');if(!reliable){this.send(packet(0x30,bytes(field(topic),v)));return Promise.resolve()}
+  const pid=(this.seq++%65535)||1,pkt=packet(0x32,bytes(field(topic),u16(pid),v));return new Promise((resolve,reject)=>{let timer;const finish=ok=>{clearTimeout(timer);this.outgoing.delete(pid);ok?resolve():reject(Error('Сервер не подтвердил отправку'))};this.outgoing.set(pid,finish);timer=setTimeout(()=>finish(false),2500);this.send(pkt)})}
+
+ close(){clearInterval(this.ping);for(const cb of this.outgoing.values())cb(false);this.outgoing.clear();if(this.ws){this.ws.onclose=null;this.ws.close()}this.ok=false}
 }
-const rootTopic=id=>'bo-race-2026-v3/'+id;
+const rootTopic=id=>'bo-race-2026-v3/'+id;const VERSION='voice-ack-8';
 function cryptKey(raw){if(!/^[a-f0-9]{32}$/.test(raw))throw Error('Некорректный код подключения');return crypto.subtle.importKey('raw',Uint8Array.from(raw.match(/../g),x=>parseInt(x,16)),'AES-GCM',false,['encrypt','decrypt'])}
 let liveKey=null;
 async function seal(topic,o){let iv=crypto.getRandomValues(new Uint8Array(12)),ct=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:enc.encode(topic)},await liveKey,enc.encode(JSON.stringify(o)));return bytes(iv,new Uint8Array(ct))}
 async function unseal(topic,p){if(p.length<29||p.length>100000)return null;try{return JSON.parse(dec.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:p.slice(0,12),additionalData:enc.encode(topic)},await liveKey,p.slice(12))))}catch{return null}}
-async function publish(topic,o){if(!relay?.ok)throw Error('Нет подключения к ведущему');const data=await seal(topic,o);relay.publish(topic,data)}
+async function publish(topic,o,reliable=false){const socket=relay;if(!socket?.ok)throw Error('Нет подключения к ведущему');const data=await seal(topic,o);await socket.publish(topic,data,reliable)}
 function connectionText(){if(controlView()&&!engineOwned)return readDisk(room)?.online?'Связь установлена':'Подключение…';return online?(view==='guest'?(Date.now()-lastSnapshot<12000?'Связь с ведущим установлена':'Восстанавливаем связь…'):'Связь установлена'):'Подключение…'}
 function displayConnection(){let e=document.querySelector('#conn');if(e){e.textContent=connectionText();e.classList.toggle('connected',(controlView()&&!engineOwned?!!readDisk(room)?.online:online)&&(view!=='guest'||Date.now()-lastSnapshot<12000))}}
 async function announce(r){if(!online||!relay?.ok||sendQueue||!r||engineOwned&&!authority())return;sendQueue=true;try{const s=snapshot(r);const {players,...v}=s;await publish(rootTopic(r.room)+'/state',{...v,roster:players.map(p=>[p.id,Math.round(p.score*100)/100,p.ready,p.signalAt||0,Math.round((p.signalLevel||0)*100),Math.round((p.speed||0)*100)])})}catch{}finally{sendQueue=false}}
-async function hostMsg(topic,payload){const r=hostCache;if(!r||engineOwned&&!authority()||topic!==rootTopic(r.room)+'/in')return;const m=await unseal(topic,payload);if(engineOwned&&!authority()||!hostCache||hostCache!==r||!m||!['join','ready','push'].includes(m.path)||!/^[a-f0-9]{32}$/.test(m.cid||'')||typeof m.rid!=='string')return;let answer;try{answer={ok:true,data:hostAction(m.path,{...m.data,joinId:m.cid},r)}}catch(e){answer={ok:false,error:e.message}}if(m.path!=='push'){try{await publish(rootTopic(r.room)+'/reply/'+m.cid,{rid:m.rid,...answer})}catch{};announce(r)}}
-async function guestMsg(topic,payload){const m=await unseal(topic,payload);if(!m)return;if(topic.endsWith('/state')&&m.room===room&&Array.isArray(m.roster)&&m.now>=(latest?.now||0)){latest=m;lastSnapshot=Date.now();displayConnection();}else{const cb=pending.get(m.rid);if(cb)cb(m)}}
+async function hostMsg(topic,payload){
+ const r=hostCache;if(!r||engineOwned&&!authority())return;const base=rootTopic(r.room);if(topic!==base+'/in'&&topic!==base+'/voice')return;
+ const m=await unseal(topic,payload);if(engineOwned&&!authority()||!hostCache||hostCache!==r||!m||!['join','ready','probe','push','voice'].includes(m.path)||!/^[a-f0-9]{32}$/i.test(m.cid||'')||typeof m.rid!=='string')return;
+ const isVoice=m.path==='voice'||m.path==='push';let answer;
+ try{answer={ok:true,data:hostAction(m.path,{...m.data,joinId:m.cid},r)}}catch(e){answer={ok:false,error:e.message,round:r.round}}
+ const reply=base+'/reply/'+m.cid;
+ if(!isVoice||m.ack||!answer.ok){try{await publish(reply,{rid:m.rid,...answer,voice:isVoice,seq:m.data?.seq||0},true)}catch{}}
+ if(!isVoice||!answer.ok)announce(r);
+}
+async function guestMsg(topic,payload){const m=await unseal(topic,payload);if(!m)return;
+ if(topic.endsWith('/state')&&m.room===room&&Array.isArray(m.roster)&&m.now>=(latest?.now||0)){latest=m;lastSnapshot=Date.now();const row=latest.roster.find(p=>p[0]===me?.id);if(row&&m.now-(row[3]||0)<1800){voiceOKAt=Date.now();voiceReject=''}displayConnection()}
+ else{if(m.voice){if(m.ok){lastVoiceAckSeq=Math.max(lastVoiceAckSeq,m.seq||0);voiceOKAt=Date.now();voiceReject=''}else{voiceReject=m.error||'Ведущий отклонил сигнал';voiceOKAt=0}}const cb=pending.get(m.rid);if(cb)cb(m)}
+}
 async function chooseRelay(id){for(let i=0;i<RELAYS.length;i++){let q=new TinyMQ(RELAYS[i],'probe-'+U().slice(0,16),()=>{},()=>{});try{await q.open([rootTopic(id)+'/probe']);q.close();return i}catch{q.close()}}throw Error('Не удалось подключиться. Проверьте интернет и повторите.')}
 async function connectLive(){if(connecting||relay?.ok||!room||controlView()&&!hostCache)return;const key=keyFor(room);if(!key)return;connecting=true;try{
  liveKey=cryptKey(key);guestCID=localStorage.getItem('race3-cid-'+room)||U();localStorage.setItem('race3-cid-'+room,guestCID);
- let base=rootTopic(room);let role=controlView();let q=new TinyMQ(RELAYS[clampN(brokerFor(room),0,RELAYS.length-1)],(role?'host-':'guest-')+U().slice(0,18),role?hostMsg:guestMsg,ok=>{online=ok;if(role&&hostCache&&(!engineOwned||authority())){hostCache.online=ok;writeRoom(hostCache)}displayConnection()});relay=q;await q.open(role?[base+'/in']:[base+'/state',base+'/reply/'+guestCID]);if(role&&hostCache)await announce(hostCache);if(!role)guestLastReconnect=Date.now();
+ let base=rootTopic(room);let role=controlView();let q=new TinyMQ(RELAYS[clampN(brokerFor(room),0,RELAYS.length-1)],(role?'host-':'guest-')+U().slice(0,18),role?hostMsg:guestMsg,ok=>{online=ok;if(role&&hostCache&&(!engineOwned||authority())){hostCache.online=ok;writeRoom(hostCache)}displayConnection()});relay=q;await q.open(role?[base+'/in',base+'/voice']:[base+'/state',base+'/reply/'+guestCID]);if(role&&hostCache)await announce(hostCache);if(!role)guestLastReconnect=Date.now();
  }catch(e){online=false;displayConnection()}finally{connecting=false}}
-async function rpc(path,data){if(!relay?.ok)throw Error('Нет связи с ведущим. Не закрывайте страницу, попробуйте ещё раз.');const rid=guestCID+'-'+(++counter),topic=rootTopic(room)+'/in',m={cid:guestCID,rid,path,data};if(path==='push'){m.data={id:data.id,token:data.token,round:data.round,level:data.level,energy:data.energy,seq:data.seq};await publish(topic,m);return {ok:true}}
- return new Promise((resolve,reject)=>{let retries=0,t;const finish=m=>{clearTimeout(t);pending.delete(rid);m.ok?resolve(m.data):reject(Error(m.error||'Ошибка регистрации'))};pending.set(rid,finish);const send=async()=>{try{await publish(topic,m)}catch{}if(!pending.has(rid))return;if(++retries>=4){t=setTimeout(()=>{pending.delete(rid);reject(Error('Ведущий не ответил. Проверьте связь и повторите.'))},2500);return}t=setTimeout(send,1800)};send()})
+async function rpc(path,data){
+ if(!relay?.ok)throw Error('Нет связи с ведущим. Не закрывайте страницу, попробуйте ещё раз.');
+ const rid=guestCID+'-'+(++counter),base=rootTopic(room);let topic=base+'/in',m={cid:guestCID,rid,path,data};
+ if(path==='push'||path==='voice'){
+  topic=base+'/voice';m.path='voice';m.data={id:data.id,token:data.token,round:data.round,level:data.level,seq:data.seq,session:voiceSession};m.ack=Date.now()-voiceProbeAt>750;if(m.ack)voiceProbeAt=Date.now();
+  // Reliable MQTT receipt plus an independent host reply. Same registration channel is duplicated only when host ACK is absent.
+  await publish(topic,m,true);if(Date.now()-voiceOKAt>1800){await publish(base+'/in',m,true)}return {ok:true}
+ }
+ return new Promise((resolve,reject)=>{let retries=0,t;const finish=m=>{clearTimeout(t);pending.delete(rid);m.ok?resolve(m.data):reject(Error(m.error||'Ошибка регистрации'))};pending.set(rid,finish);const send=async()=>{try{await publish(topic,m,true)}catch{}if(!pending.has(rid))return;if(++retries>=3){t=setTimeout(()=>{pending.delete(rid);reject(Error('Ведущий не ответил. Проверьте связь и повторите.'))},2000);return}t=setTimeout(send,1200)};send()})
 }
 let standalone=false;
 async function liveApi(path,b){if(path==='create'){let id=U().slice(0,24),secret=U(),key=U();const broker=await chooseRelay(id);let r={room:id,secret,key,broker,phase:'lobby',starts:0,duration:DURATION,round:0,online:false,players:[]};localStorage.setItem(dbkey(id),JSON.stringify(r));return {room:id,secret}}
@@ -1429,7 +1456,7 @@ async function liveApi(path,b){if(path==='create'){let id=U().slice(0,24),secret
  let r=roomRead(room);if(!r)throw Error('Забег не найден');if(view==='screen'){if(path!=='state')throw Error('Только ведущий');return snapshot(r)}
  if(path==='state')return snapshot(r);return engineChannel||engineOwned?controlCommand(path,b):hostAction(path,b,r)
 }
-function liveLink(v,r=room){let url=location.origin+location.pathname+'?view='+v+'&room='+encodeURIComponent(r);if(v==='guest'){let a=roomRead(r);url+='&b='+a.broker+'#key='+a.key}return url}
+function liveLink(v,r=room){let url=location.origin+location.pathname+'?v='+VERSION+'&view='+v+'&room='+encodeURIComponent(r);if(v==='guest'){let a=roomRead(r);url+='&b='+a.broker+'#key='+a.key}return url}
 function liveBoot(){if(!room)return;if(controlView()&&readDisk(room)&&(view==='screen'||host)){initEngine()}else if(view==='guest'){connectLive();setInterval(()=>{const now=Date.now();if(relay?.ok&&now-lastSnapshot>12000&&now-guestLastReconnect>12000){guestLastReconnect=now;relay.close();relay=null;online=false}if(!relay?.ok)connectLive();displayConnection()},1500);document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(!relay?.ok)connectLive();displayConnection()}})}}
 
 const app=document.querySelector('#app'), qs=new URLSearchParams(location.search), room=qs.get('room'), view=qs.get('view')||'host';
@@ -1459,11 +1486,12 @@ function guestForm(){
  $('join').onclick=async e=>{const name=$('name').value.trim();if(!photo||!name||!$('consent').checked){showErr(!photo?'Сначала сделай селфи.':!name?'Введи имя.':'Подтверди согласие.');return}e.target.disabled=true;try{me=await api('join',{name,gender,photo,table:''});me.profile={name,gender,photo};me.joined=Date.now();localStorage.setItem('bo-player-'+room,JSON.stringify(me));guestRace();await refresh()}catch(e){showErr(e.message);$('join').disabled=false}};render();
 }
 function guestRace(){
- app.innerHTML='<div class="wrap guest joinflow">'+header('<span class="tag">GATE B07</span>')+'<section class="card lobby miccard"><div class="steps"><span>1. Пассажир</span><b id="micStep">2. Микрофон</b><span id="startStep">3. Старт</span></div><div id="gstatus" class="gameStatus">Проверка микрофона</div><canvas id="myRunner" style="width:200px;height:180px"></canvas><h2 id="guestName">Ваш пассажир</h2><p id="message" class="muted">Включи микрофон, затем скажи что-нибудь громко.</p><button id="mic" class="primarywide">Включить микрофон</button><div class="meter"><i id="meter"></i></div><div class="row spread"><span>Громкость микрофона</span><b id="level">0%</b></div><p id="voiceStatus" class="muted" aria-live="polite">Микрофон не включён</p><div id="raceProgress" hidden><div class="meter"><i id="distance"></i></div><div class="row spread"><span>Пройдено</span><b id="distN">0%</b></div></div><div id="error" class="status"></div></section></div>';document.querySelector('#mic').onclick=enableMic
+ app.innerHTML='<div class="wrap guest joinflow">'+header('<span class="tag">GATE B07</span>')+'<section class="card lobby miccard"><div class="steps"><span>1. Пассажир</span><b id="micStep">2. Микрофон</b><span id="startStep">3. Старт</span></div><div id="gstatus" class="gameStatus">Проверка микрофона</div><canvas id="myRunner" style="width:200px;height:180px"></canvas><h2 id="guestName">Ваш пассажир</h2><p id="message" class="muted">Включи микрофон, затем скажи что-нибудь громко.</p><button id="mic" class="primarywide">Включить микрофон</button><div class="meter"><i id="meter"></i></div><div class="row spread"><span>Громкость микрофона</span><b id="level">0%</b></div><p id="voiceStatus" class="muted" aria-live="polite">Микрофон не включён</p><button id="voiceTest" class="secondary mini">Проверить связь с ведущим</button><div id="raceProgress" hidden><div class="meter"><i id="distance"></i></div><div class="row spread"><span>Пройдено</span><b id="distN">0%</b></div></div><div id="error" class="status"></div></section></div>';document.querySelector('#mic').onclick=enableMic;document.querySelector('#voiceTest').onclick=verifyVoiceLink
 }
-let micReady=false,testing=false,wakeLock=null,micStarting=false,voiceEnergy=0,voiceSeq=0,voiceRound=-1,voiceTick=0,voicePeak=0,voiceSum=0,voiceSamples=0,lastVoiceSent=0,lastSentLevel=0;
+let micReady=false,testing=false,wakeLock=null,micStarting=false,voiceEnergy=0,voiceSeq=0,voiceRound=-1,voiceTick=0,voicePeak=0,voiceSum=0,voiceSamples=0,lastVoiceSent=0,lastSentLevel=0,checkingVoice=false,verifiedVoice=false,micSendPending=false;
 async function keepAwake(){try{if(!document.hidden&&!wakeLock){wakeLock=await navigator.wakeLock?.request('screen');wakeLock?.addEventListener('release',()=>{wakeLock=null})}}catch{}}
 function micStatus(message){const el=document.querySelector('#voiceStatus');if(el)el.textContent=message}
+async function verifyVoiceLink(){if(checkingVoice||!me)return;checkingVoice=true;const el=document.querySelector('#voiceTest');if(el)el.disabled=true;micStatus('Проверяем двустороннюю связь…');try{const result=await api('probe',{id:me.id,token:me.token});if(result?.version!==VERSION)throw Error('Обнови страницу ведущего и создай новый QR-код.');verifiedVoice=true;voiceOKAt=Date.now();voiceReject='';micStatus('Двусторонняя связь подтверждена ✓');if(el)el.textContent='Связь подтверждена ✓'}catch(e){verifiedVoice=false;micStatus(e.message);if(el)el.textContent='Повторить проверку связи'}finally{checkingVoice=false;if(el)el.disabled=false}}
 function stopMic(){if(mic){mic.stream.getTracks().forEach(x=>x.stop());mic.ctx.close().catch(()=>{});mic=null}micReady=false;level=0}
 function readRms(a,data,byteData){let sq=0;if(typeof a.getFloatTimeDomainData==='function'){try{a.getFloatTimeDomainData(data);for(const x of data)sq+=x*x;const rms=Math.sqrt(sq/data.length);if(rms>0||typeof a.getByteTimeDomainData!=='function')return rms;sq=0}catch{sq=0}}a.getByteTimeDomainData(byteData);for(const x of byteData)sq+=((x-128)/128)**2;return Math.sqrt(sq/byteData.length)}
 function voiceStrength(rms,noise){const threshold=Math.max(.0012,Math.min(.012,noise*1.25+.0004));const signal=Math.max(0,rms-threshold);if(signal<=.0005)return 0;return Math.max(0,Math.min(1,Math.log1p(signal*350)/Math.log1p(.075*350)))}
@@ -1480,7 +1508,7 @@ async function enableMic(){
   mic={stream,ctx,a,src,silence,data:new Float32Array(a.fftSize),byteData:new Uint8Array(a.fftSize),floor:.004,started:Date.now(),low:1};
   micReady=true;testing=true;keepAwake();btn.disabled=false;btn.textContent='Микрофон включён · перепроверить';showErr('');micStatus('Скажи что-нибудь громко — проверь шкалу');
   const track=stream.getAudioTracks()[0];track?.addEventListener('ended',()=>{if(mic?.stream===stream){stopMic();micStatus('Микрофон отключён. Нажми кнопку ещё раз.');btn.disabled=false;btn.textContent='Включить микрофон'}});
-  api('ready',{id:me.id,token:me.token}).catch(()=>{}); // microphone activation does not depend on network acknowledgement
+  verifyVoiceLink();
  }catch(e){if(stream)stream.getTracks().forEach(x=>x.stop());if(ctx)ctx.close().catch(()=>{});mic=null;micReady=false;showErr(e.name==='NotAllowedError'?'Разреши микрофон в настройках браузера и попробуй снова.':e.message||'Нет доступа к микрофону');micStatus('Микрофон не подключён');btn.disabled=false;btn.textContent='Включить микрофон'}
  finally{micStarting=false}
 }
@@ -1497,18 +1525,18 @@ function sampleVoice(now=Date.now()){
  if(state?.phase==='race'){voiceEnergy+=v*dt;const c=document.querySelector('#myRunner');if(c){c.dataset.speed=String(level);c.dataset.running=level>0?'1':'0'}if(now-lastVoiceSent>170&&((level===0&&lastSentLevel>0)||(lastSentLevel===0&&level>.02)||Math.abs(level-lastSentLevel)>.22))sendVoice()}
 }
 function sendVoice(){if(!micReady||!mic||!me||!state||!['lobby','countdown','race'].includes(state.phase))return;
- const report=Math.max(0,Math.min(1,level));voicePeak=0;voiceSum=0;voiceSamples=0;
- if(state.round!==voiceRound){voiceRound=state.round;voiceEnergy=0;voiceSeq=0}const seq=++voiceSeq;lastVoiceSent=Date.now();lastSentLevel=report;api('push',{id:me.id,token:me.token,level:report,round:state.round,energy:voiceEnergy,seq}).catch(()=>{micStatus('Связь восстанавливается — не закрывай игру')});
+ if(micSendPending&&Date.now()-lastVoiceSent<900&&level>0)return;const report=Math.max(0,Math.min(1,level));voicePeak=0;voiceSum=0;voiceSamples=0;
+ if(state.round!==voiceRound){voiceRound=state.round;voiceEnergy=0;voiceSeq=0}const seq=++voiceSeq;lastVoiceSent=Date.now();lastSentLevel=report;micSendPending=true;api('voice',{id:me.id,token:me.token,level:report,round:state.round,energy:voiceEnergy,seq}).catch(e=>{micStatus('Нет подтверждения сервера · '+e.message)}).finally(()=>{micSendPending=false});
 }
 function updateGuest(){const p=state.players.find(x=>x.id===me?.id);if(!p){if(me&&Date.now()-(me.joined||0)>7000){showErr('Ожидаем подтверждения регистрации от ведущего.')}return}
  document.querySelector('#guestName').textContent=p.name;const c=document.querySelector('#myRunner');c.dataset.person=p.gender;c.dataset.photo=p.has_photo?photoURL(p.id):'';c.dataset.running=state.phase==='race'&&level>0?'1':'0';c.dataset.speed=String(state.phase==='race'?level:0);
  const g=document.querySelector('#gstatus'),msg=document.querySelector('#message');
- if(state.phase==='lobby'){g.textContent=micReady&&p.ready?'Ты готов!':'Проверка микрофона';msg.textContent=micReady?'Проверь шкалу громкости и дождись старта.':'Включи микрофон и проверь звук.'}
+ if(state.phase==='lobby'){g.textContent=micReady&&p.ready&&(verifiedVoice||Date.now()-voiceOKAt<2500)?'Ты готов!':'Проверка микрофона';msg.textContent=micReady?'Проверь шкалу громкости и дождись старта.':'Включи микрофон и проверь звук.'}
  if(state.phase==='countdown'){g.textContent=String(Math.max(1,Math.min(3,Math.ceil((state.starts-Date.now()-offset)/1000))));msg.textContent='Приготовься!'}
  if(state.phase==='race'){g.textContent=micReady?'КРИЧИ!':'Включи микрофон';msg.textContent=micReady?'Громкость = скорость. Молчишь — стоишь.':'Подтверди доступ к микрофону, чтобы участвовать.'}
  if(state.phase==='finished'){g.textContent='ФИНИШ!';msg.textContent='Твоё место: '+state.rank+' из '+state.total}
  document.querySelector('#raceProgress').hidden=!['race','finished'].includes(state.phase);document.querySelector('#distance').style.width=p.score+'%';document.querySelector('#distN').textContent=Math.round(p.score)+'%';
- if(micReady&&mic?.ctx.state==='running'){const age=state.now-(p.signalAt||0);if(age<3000){micStatus(p.signalLevel>.015?'Голос принят ведущим ✓ · '+Math.round(p.signalLevel*100)+'%':'Связь с ведущим есть · говори громче')}else if(lastVoiceSent&&Date.now()-lastVoiceSent<2000){micStatus('Ожидаем подтверждение голосового сигнала…')}}
+ if(micReady&&mic?.ctx.state==='running'&&!checkingVoice){const age=state.now-(p.signalAt||0);if(age<3000){micStatus(p.signalLevel>.015?'Голос принят ведущим ✓ · '+Math.round(p.signalLevel*100)+'%':'Связь с ведущим есть · говори громче')}else if(voiceReject){micStatus(voiceReject)}else if(lastVoiceSent&&Date.now()-lastVoiceSent<2000){micStatus('Не получен ответ ведущего · нажми проверку связи')}}
  document.querySelector('#micStep').classList.toggle('done',micReady&&p.ready);document.querySelector('#startStep').classList.toggle('done',state.phase!=='lobby');
 }
 function photoURL(id){return view==='guest'?(me?.profile?.photo||''):getPhoto(room,id)}
