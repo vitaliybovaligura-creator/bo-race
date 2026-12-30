@@ -1310,7 +1310,7 @@ const qrCache={};function qrRequire(n){n=n.replace(/^\.\//,"");if(qrCache[n])ret
 
 </script><script>
 /* Dedicated server: same-origin HTTPS, no third-party brokers or host-tab authority. */
-const VERSION='dedicated-13';
+const VERSION='dedicated-14';
 const U=()=>crypto.randomUUID().replaceAll('-',''),parse=(v,f=null)=>{try{return JSON.parse(v)||f}catch{return f}};
 let voiceOKAt=0,voiceReject='',relay={count:1},cachedState=null,cachedAt=0,clockOffset=null,clockSamples=[],pendingPoll=null,progressPending=false,lastRtt=0,lastSentAt=0;
 function controlSecret(){return room?localStorage.getItem('bo-host-'+room):null}
@@ -1343,17 +1343,31 @@ function brand(){return ''}
 function header(extra=''){return '<div class="header">'+extra+'<span id="conn" class="connection"></span></div>'}
 function qr(el,url){const q=new QRCode(-1,1);q.addData(url);q.make();let n=q.getModuleCount(),c=document.createElement('canvas'),s=5;c.width=c.height=(n+8)*s;let x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.fillStyle='#101820';for(let i=0;i<n;i++)for(let j=0;j<n;j++)if(q.isDark(i,j))x.fillRect((j+4)*s,(i+4)*s,s,s);el.replaceChildren(c)}
 function landing(){app.innerHTML='<div class="wrap"><section class="card hero"><div class="biggate">B07</div><span class="tag">ПЕРЕСАДКА · GATE B07</span><h1>УСПЕТЬ<br>НА РЕЙС</h1><p>Голосовой забег на пересадку. Кто первым успеет к выходу?</p><button id="create">Открыть регистрацию</button><p class="muted">150 участников · 40 секунд</p><small class="muted">Premium Airport · отдельный сервер</small><div id="error" class="status"></div></section><section class="card"><div class="row spread"><h2>Образы пассажиров</h2></div><div class="landingchars">'+characters.map(c=>'<div><canvas data-person="'+c.id+'" data-running="1"></canvas><b>'+c.name+'</b></div>').join('')+'</div></section></div>';document.querySelector('#create').onclick=async e=>{e.target.disabled=true;e.target.textContent='Подключаемся…';try{const j=await api('create',{});localStorage.setItem('bo-host-'+j.room,j.secret);location.href=link('host',j.room)}catch(e){showErr(e.message);e.target.disabled=false;e.target.textContent='Открыть регистрацию'}}}
+let hallDetails=null,hallWindow=null,hallOpening=false;
 async function openHallScreen(){
- const detailsPromise=typeof window.getScreenDetails==='function'&&window.screen.isExtended!==false?window.getScreenDetails().catch(()=>null):Promise.resolve(null);
- const popup=window.open(link('screen'),'race-screen','popup,width=1000,height=700');
- if(!popup){showErr('Разрешите всплывающие окна для игры и нажмите ещё раз.');return}
- const details=await detailsPromise;
- if(popup.closed)return;
- const current=details?.currentScreen;
- const other=details?.screens?.find(s=>s!==current&&(s.left!==current?.left||s.top!==current?.top));
- if(other){try{popup.moveTo(other.availLeft,other.availTop);popup.resizeTo(other.availWidth,other.availHeight);popup.focus();showErr('Экран зала открыт. Для полноэкранного режима нажмите кнопку на экране зала.');return}catch{}}
- try{popup.focus()}catch{}
- showErr('Экран зала открыт отдельно. При необходимости перенесите окно на проектор вручную.');
+ if(hallOpening)return;
+ hallOpening=true;
+ const button=document.querySelector('#screen');
+ let failure='';
+ try{
+  if(!hallDetails&&typeof window.getScreenDetails==='function'){
+   showErr('Определяем дисплеи. Если Chrome запрашивает разрешение, нажмите «Разрешить».');
+   try{hallDetails=await window.getScreenDetails()}catch(e){failure='Chrome не разрешил управление дисплеями.'}
+  }else if(!hallDetails){failure='Этот браузер не поддерживает управление дисплеями.'}
+  const current=hallDetails?.currentScreen;
+  const others=(hallDetails?.screens||[]).filter(s=>s.left!==current?.left||s.top!==current?.top);
+  const other=others.find(s=>!s.isInternal)||others[0];
+  const features=other?'popup=yes,left='+Math.round(other.availLeft+3)+',top='+Math.round(other.availTop+3)+',width='+Math.max(300,Math.round(other.availWidth-12))+',height='+Math.max(240,Math.round(other.availHeight-70)):'popup=yes,width=1000,height=700';
+  const previous=hallWindow;
+  const popup=window.open(link('screen'),'race-screen-'+Date.now(),features);
+  if(!popup){showErr('Окно заблокировано. Разрешите всплывающие окна или нажмите «Открыть экран зала» ещё раз.');return}
+  hallWindow=popup;
+  try{if(previous&&!previous.closed)previous.close();popup.focus()}catch{}
+  if(!other){showErr((failure||'Chrome видит только один дисплей. Проверьте режим расширения экрана.')+' Окно зала можно перенести вручную.');return}
+  const onTarget=()=>{const cx=popup.screenX+popup.outerWidth/2,cy=popup.screenY+popup.outerHeight/2;return cx>=other.left&&cx<other.left+other.width&&cy>=other.top&&cy<other.top+other.height};
+  showErr('Выбран второй дисплей: '+(other.label||'внешний монитор')+'.');
+  setTimeout(()=>{if(popup.closed||hallWindow!==popup)return;try{if(!onTarget()){popup.moveTo(other.availLeft+3,other.availTop+3);popup.resizeTo(other.availWidth-12,other.availHeight-12)}setTimeout(()=>{if(!popup.closed&&hallWindow===popup){try{showErr(onTarget()?'Экран зала открыт на втором дисплее. Нажмите «На весь экран».':'Chrome определил второй дисплей, но не перенёс окно. Выйдите из полноэкранного режима ведущего или перенесите окно вручную.')}catch{}}},350)}catch{showErr('Второй дисплей найден. Если окно осталось на основном мониторе, перенесите его вручную.')}},300);
+ }finally{hallOpening=false;}
 }
 function hostUI(){app.innerHTML='<div class="wrap hostwrap">'+header('<a href="./">← На главную</a>')+'<div class="hosttop"><h1>Панель ведущего</h1><span class="tag" id="hostPhase"></span></div><div class="grid hostgrid"><section class="card hostcontrols"><h2>Управление забегом</h2><div class="hostsettings"><span>Длительность<b>40 сек</b></span><span>Лимит гостей<b>150</b></span></div><p class="intro">Экран зала откроется на втором мониторе, если доступ разрешён. Можно перенести окно вручную.</p><button id="screen" class="primarywide"><span>Открыть экран зала</span><span aria-hidden="true">↗</span></button><button id="start" class="primarywide">Начать забег</button><div class="row hostactions"><button id="demo" class="secondary">+ 1 тестовый бегун</button><button id="stop" class="secondary">Финиш</button><button id="reset" class="secondary">Ещё забег</button></div><div class="status" id="error"></div></section><section class="card lobby hostqr"><h2>Регистрация гостей</h2><div class="qr" id="qr"></div><div class="hostcount"><strong id="count">0 / 150</strong><small>Пассажиров зарегистрировано</small></div><div class="capacitybar"><i id="hostBar"></i></div><p id="qrHint" class="muted">Проверяем связь…</p><div class="joinlinks"><button class="secondary" id="copy">Копировать ссылку</button><a id="guestLink" href="'+link('guest')+'" target="_blank">Форма гостя ↗</a></div></section></div><section class="card passengerpanel"><div class="row spread"><h2>Список пассажиров</h2><span class="tag" id="readyCount"></span></div><div class="list" id="passengers"></div></section><div class="endline"><button id="close" class="danger">Завершить мероприятие и удалить данные</button></div></div>';
  qr(document.querySelector('#qr'),link('guest'));const g=id=>document.getElementById(id);g('screen').onclick=openHallScreen;g('copy').onclick=async()=>{try{await navigator.clipboard.writeText(link('guest'));showErr('Ссылка скопирована')}catch{showErr(link('guest'))}};g('start').onclick=()=>act('start');g('stop').onclick=()=>act('finish');g('reset').onclick=()=>act('reset');g('demo').onclick=()=>act('demo');g('close').onclick=async()=>{if(confirm('Удалить имена, фото и результаты всех участников?')){await act('close');location.href=location.pathname}};g('passengers').onclick=e=>{if(e.target.dataset.remove)act('remove',{id:e.target.dataset.remove})}}
